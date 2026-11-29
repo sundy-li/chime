@@ -258,6 +258,8 @@ public final class ChimeVoiceController {
     private var reviewTimeout: Task<Void, Never>?
     private var alternative: String?
     private var neuralAlternative = false
+    /// How long a suggestion waits for a choice before an in-place one is adopted.
+    static let reviewWait: Duration = .seconds(4)
     private static let reviewLog = Logger(subsystem: "app.tyrchen.inputmethod.Chime", category: "VoiceReview")
     private var utteranceStart: Int?
     private var inlinePreview: String?
@@ -554,7 +556,7 @@ public final class ChimeVoiceController {
     }
 
     /// Commits `text` (if any) to the target client and returns to idle.
-    private func endSession(commit text: String?, error: String?, replacement: NSRange = NSRange(location: NSNotFound, length: 0)) {
+    private func endSession(commit text: String?, error: String?) {
         reviewID = nil
         reviewTabTap.endReview()
         reviewHoldTask?.cancel(); reviewHoldTask = nil
@@ -581,7 +583,7 @@ public final class ChimeVoiceController {
         let committed = text ?? ""
         if let client {
             if !committed.isEmpty {
-                client.insertText(committed, replacementRange: replacement)
+                client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
             } else if hasMarkedText {
                 client.setMarkedText(
                     "",
@@ -751,28 +753,32 @@ public final class ChimeVoiceController {
         alternative = candidate
         neuralAlternative = neural
         let label = neural ? "同音建议" : "词库建议"
-        Self.reviewLog.info("show suggestion HUD; copy-only: \(self.reviewSite == .copyOnly, privacy: .public)")
+        Self.reviewLog.info("show suggestion HUD; copy-only: \(self.reviewSite?.replaceable != true, privacy: .public)")
         let id = UUID()
         reviewID = id
         let confirm: () -> Void = { [weak self] in
             guard let self, self.phase == .reviewing, self.reviewID == id else { return }
             self.resolveSuggestion(accept: true)
         }
-        let action = reviewSite == .copyOnly ? "复制" : "采用"
-        let fallbackHint = "\(label) · 轻点\(activeSpec?.label ?? "语音键")\(action) · Esc 保留原文"
+        let replaceable = reviewSite?.replaceable == true
+        let action = replaceable ? "采用" : "复制"
+        // No choice within the timeout adopts an in-place suggestion. A copy-only site keeps the
+        // original: silently overwriting the clipboard is never a default.
+        let timeoutNote = replaceable ? " · \(Int(Self.reviewWait.components.seconds)) 秒后自动采用" : ""
+        let fallbackHint = "\(label) · 轻点\(activeSpec?.label ?? "语音键")\(action) · Esc 保留原文\(timeoutNote)"
         let showFallback = { [weak self] in
             guard self?.reviewID == id else { return }
             VoiceInputPanel.shared.showReview(text: candidate, hint: fallbackHint, button: action, adopt: confirm)
         }
         if reviewTabTap.begin(bundleID: target?.client.bundleIdentifier(), adopt: confirm, unavailable: showFallback) {
-            VoiceInputPanel.shared.showReview(text: candidate, hint: "\(label) · Tab \(action) · Esc 保留原文", button: action, adopt: confirm)
+            VoiceInputPanel.shared.showReview(text: candidate, hint: "\(label) · Tab \(action) · Esc 保留原文\(timeoutNote)", button: action, adopt: confirm)
         } else {
             showFallback()
         }
         reviewTimeout = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, self?.phase == .reviewing else { return }
-            self?.resolveSuggestion(accept: false)
+            try? await Task.sleep(for: Self.reviewWait)
+            guard !Task.isCancelled, let self, self.phase == .reviewing, self.reviewID == id else { return }
+            self.resolveSuggestion(accept: replaceable, mayCopy: false)
         }
     }
 
@@ -790,31 +796,34 @@ public final class ChimeVoiceController {
         if reviewSite != nil { return true } // ranking -> HUD, don't write twice
         lastText = text
         if inlinePreview == nil { showInline(text) }
-        var current = site(for: text, client: client)
-        if current == .copyOnly, let inlinePreview {
-            switch site(for: inlinePreview, client: client) {
-            case .marked:
-                showInline(text)
-                current = site(for: text, client: client)
-            case .committed(let range):
-                // Host already committed the partial. Update only that verified span, once.
-                client.insertText(text, replacementRange: range)
-                current = site(for: text, client: client)
-                hasMarkedText = false
-                reviewSite = current
-                return true
-            case .copyOnly: break
-            }
-        }
-        if current == .copyOnly {
-            // Preserve the old normal dictation commit, but *still* offer the suggestion.
-            // If we can verify what was inserted, confirmation may replace that exact range.
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        let preview = inlinePreview ?? text
+        var current = site(for: preview, client: client)
+        switch current {
+        case .marked:
+            // Swap our own composition to the final text; confirmation commits over it.
+            if preview != text { showInline(text) }
             current = site(for: text, client: client)
-            if case .marked = current { current = .copyOnly }
+        case .committed(let range):
+            // Host already committed the partial. Update only that verified span, once; the
+            // original is then committed text, so confirmation can only copy.
+            client.insertText(text, replacementRange: range)
+            hasMarkedText = false
+            reviewSite = .copyOnly
+            Self.reviewLog.info("review site: host committed preview; copy only")
+            return true
+        case .copyOnly:
+            break
         }
-        if case .marked = current { hasMarkedText = true } else { hasMarkedText = false }
+        if current.replaceable {
+            hasMarkedText = true
+        } else {
+            // Preserve the normal dictation commit, but still offer the suggestion to copy.
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            hasMarkedText = false
+            current = .copyOnly
+        }
         reviewSite = current
+        Self.reviewLog.info("review site: \(current.replaceable ? "composition" : "copy only", privacy: .public)")
         return true
     }
 
@@ -826,33 +835,35 @@ public final class ChimeVoiceController {
     }
 
     @discardableResult
-    private func resolveSuggestion(accept: Bool) -> Bool {
+    private func resolveSuggestion(accept: Bool, mayCopy: Bool = true) -> Bool {
         let config = ChimeEngineBridge.shared.currentConfig.voice
         guard reviewTargetIsCurrent(), let target else {
             cancelSession()
             return false
         }
         let adopt = accept && config.lexicon_suggestions && (!neuralAlternative || config.pinyin_rerank)
-        if reviewSite == .copyOnly {
-            if adopt, let alternative {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(alternative, forType: .string)
-            }
-            endSession(commit: nil, error: nil) // fallback has already committed the original
+        let current = site(for: lastText, client: target.client)
+        if reviewSite?.replaceable == true, current.replaceable {
+            endSession(commit: adopt ? alternative : lastText, error: nil)
             return true
         }
-        let current = site(for: lastText, client: target.client)
-        switch (reviewSite, current) {
-        case (.marked(let old), .marked(let now)) where old == now:
-            endSession(commit: adopt ? alternative : lastText, error: nil)
-        case (.marked(let old), .committed(let now)) where old == now,
-             (.committed(let old), .committed(let now)) where old == now:
-            hasMarkedText = false
-            endSession(commit: adopt ? alternative : nil, error: nil, replacement: now)
-        default:
-            self.target = nil // caret moved or text changed; never clear another composition
-            endSession(commit: nil, error: nil)
-            return false
+        if reviewSite?.replaceable == true {
+            Self.reviewLog.info("review site changed before confirmation; copy only")
+            if case .committed = current {
+                hasMarkedText = false // the host committed our composition itself
+            } else {
+                self.target = nil // caret moved or text changed; never clear another composition
+            }
+        }
+        // The original is committed text. Never rewrite it backwards (see `VoiceReviewSite`).
+        let copied = adopt && mayCopy ? alternative : nil
+        if let copied {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(copied, forType: .string)
+        }
+        endSession(commit: nil, error: nil)
+        if copied != nil {
+            VoiceInputPanel.shared.flash(message: "已复制建议，可粘贴替换原句", anchor: nil, isError: false)
         }
         return true
     }

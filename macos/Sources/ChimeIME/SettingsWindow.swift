@@ -495,7 +495,7 @@ struct ChimeSettingsView: View {
                 }
                 Toggle("边说边出字", isOn: $config.voice.live_preview)
                 Toggle("松键后智能整理最终稿", isOn: smartFinal)
-                Text("补标点和分段，删去重复与口头填充词；词库和内置千问发现同音错字时在浮窗给出建议，轻点 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 采用（已在「辅助功能」授权 Chime 时也可按 Tab），Esc 保留原稿。只处理本次口述，不改已输入的文字。关闭后按原话上屏。")
+                Text("补标点和分段，删去重复与口头填充词；词库和内置千问发现同音错字时在浮窗给出建议，轻点 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 采用（已在「辅助功能」授权 Chime 时也可按 Tab），Esc 或继续打字保留原稿，不操作 4 秒后自动采用。只处理本次口述，不改已输入的文字。关闭后按原话上屏。")
                     .font(.caption).foregroundStyle(.secondary)
                 if smartFinalMixed {
                     Text("当前沿用旧设置，只开启了部分整理功能；打开开关后全部启用。")
